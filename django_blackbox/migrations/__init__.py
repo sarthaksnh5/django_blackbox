@@ -1,2 +1,0 @@
-"""Migrations for server incidents."""
-

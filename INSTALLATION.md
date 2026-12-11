@@ -31,7 +31,7 @@ This installs the package in "editable" mode, so any changes you make to the cod
 3. **Install with optional dependencies:**
 
 ```bash
-pip install -e ".[ulid]"
+pip install -e ".[dev]"
 ```
 
 4. **Install with development dependencies:**
@@ -50,12 +50,6 @@ If the package is published on PyPI:
 
 ```bash
 pip install django-blackbox
-```
-
-Or for ULID-based incident IDs:
-
-```bash
-pip install django-blackbox[ulid]
 ```
 
 ---
@@ -117,6 +111,8 @@ REST_FRAMEWORK = {
 Run migrations to create the Incident table:
 
 ```bash
+# First set MIGRATION_MODULES = {"django_blackbox": "myproject.blackbox_migrations"}
+# and create that package (see README, "Database Migrations").
 python manage.py makemigrations django_blackbox
 python manage.py migrate
 ```

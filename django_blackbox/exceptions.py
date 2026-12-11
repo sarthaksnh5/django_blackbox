@@ -18,7 +18,10 @@ class ServerIncident(APIException):
             # your code
             part.append({...})
         except Exception as e:
-            raise ServerIncident(f"An error occurred while generating report: {e}") from e
+            raise ServerIncident("Report generation failed.") from e
+
+    The detail is sent to the client, so keep it generic and let the
+    incident's stacktrace carry the exception (``from e`` keeps the cause).
     """
     
     status_code = 500

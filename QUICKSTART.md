@@ -35,6 +35,8 @@ MIDDLEWARE = [
 ## 3. Run migrations
 
 ```bash
+# First set MIGRATION_MODULES = {"django_blackbox": "myproject.blackbox_migrations"}
+# and create that package (see README, "Database Migrations").
 python manage.py makemigrations django_blackbox
 python manage.py migrate
 ```

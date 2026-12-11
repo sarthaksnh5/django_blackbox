@@ -1,19 +1,52 @@
 """
-Admin interface for managing server incidents.
+Admin for incidents, request activity and request documents.
+
+Everything shown here came from untrusted clients, so values are always
+escaped. Activity rows are read-only; only superusers may delete them.
+Stored documents can be downloaded only by users that pass
+DOCUMENT_ACCESS_CALLABLE (by default, superusers).
 """
 import json
 
 from django.contrib import admin
-from django.utils.html import format_html
-from django.utils.safestring import mark_safe
+from django.core.exceptions import PermissionDenied
+from django.http import FileResponse, Http404
+from django.shortcuts import get_object_or_404
+from django.urls import path, reverse
+from django.utils import timezone
+from django.utils.html import format_html, format_html_join
 
-from django_blackbox.models import Incident, RequestActivity
+from django_blackbox.documents import can_download_documents, get_document_storage
+from django_blackbox.models import Incident, RequestActivity, RequestDocument
+
+_PRE_STYLE = (
+    "background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; "
+    "max-height: 400px; overflow-y: auto; white-space: pre-wrap;"
+)
+
+
+def _pre(value):
+    """Escaped <pre> block for any stored value (dicts are pretty-printed)."""
+    if value in (None, "", {}, []):
+        return "-"
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, indent=2, ensure_ascii=False, default=str)
+    return format_html('<pre style="{}">{}</pre>', _PRE_STYLE, str(value))
+
+
+def _headers_text(headers):
+    if not headers:
+        return None
+    return "\n".join(f"{k}: {v}" for k, v in headers.items())
+
+
+def _truncate(text, length=50):
+    text = text or ""
+    return f"{text[: length - 3]}..." if len(text) > length else text
 
 
 @admin.register(Incident)
 class IncidentAdmin(admin.ModelAdmin):
-    """Admin interface for Incident model."""
-
     list_display = [
         "incident_id",
         "status",
@@ -23,19 +56,8 @@ class IncidentAdmin(admin.ModelAdmin):
         "occurred_at",
         "occurrence_count",
     ]
-    list_filter = [
-        "status",
-        "http_status",
-        ("occurred_at", admin.DateFieldListFilter),
-    ]
-    search_fields = [
-        "path",
-        "incident_id",
-        "request_id",
-        "exception_class",
-        "user_id",
-        "ip_address",
-    ]
+    list_filter = ["status", "http_status", ("occurred_at", admin.DateFieldListFilter)]
+    search_fields = ["path", "incident_id", "request_id", "exception_class", "user_id", "ip_address"]
     readonly_fields = [
         "id",
         "request_id",
@@ -44,6 +66,7 @@ class IncidentAdmin(admin.ModelAdmin):
         "resolved_at",
         "occurrence_count",
         "dedup_hash",
+        "session_key",
         "formatted_stacktrace",
         "formatted_headers",
         "formatted_body_preview",
@@ -118,79 +141,51 @@ class IncidentAdmin(admin.ModelAdmin):
     )
     actions = ["mark_acknowledged", "mark_resolved", "mark_suppressed"]
 
+    @admin.display(description="Path")
     def path_truncated(self, obj):
-        """Display truncated path."""
-        if len(obj.path) > 50:
-            return f"{obj.path[:47]}..."
-        return obj.path
+        return _truncate(obj.path)
 
-    path_truncated.short_description = "Path"
-
+    @admin.display(description="Stacktrace")
     def formatted_stacktrace(self, obj):
-        """Display formatted stacktrace with syntax highlighting."""
-        if not obj.stacktrace:
-            return "-"
-        
-        # Escape HTML and format as pre block
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto;">{}</pre>',
-            mark_safe(obj.stacktrace),
-        )
-        return html
+        return _pre(obj.stacktrace)
 
-    formatted_stacktrace.short_description = "Stacktrace"
-
+    @admin.display(description="Headers")
     def formatted_headers(self, obj):
-        """Display formatted headers."""
-        if not obj.headers:
-            return "-"
-        
-        formatted = "\n".join(f"{k}: {v}" for k, v in obj.headers.items())
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(_headers_text(obj.headers))
 
-    formatted_headers.short_description = "Headers"
-
+    @admin.display(description="Body Preview")
     def formatted_body_preview(self, obj):
-        """Display formatted body preview."""
-        if not obj.body_preview:
-            return "-"
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto; white-space: pre-wrap;">{}</pre>',
-            mark_safe(obj.body_preview),
-        )
-        return html
+        return _pre(obj.body_preview)
 
-    formatted_body_preview.short_description = "Body Preview"
-
+    @admin.action(description="Mark as Acknowledged")
     def mark_acknowledged(self, request, queryset):
-        """Mark selected incidents as acknowledged."""
-        queryset.update(status=Incident.Status.ACKNOWLEDGED)
+        queryset.update(status=Incident.Status.ACKNOWLEDGED, resolved_at=None)
 
-    mark_acknowledged.short_description = "Mark as Acknowledged"
-
+    @admin.action(description="Mark as Resolved")
     def mark_resolved(self, request, queryset):
-        """Mark selected incidents as resolved."""
-        from django.utils import timezone
-        queryset.update(status=Incident.Status.RESOLVED)
+        queryset.update(status=Incident.Status.RESOLVED, resolved_at=timezone.now())
 
-    mark_resolved.short_description = "Mark as Resolved"
-
+    @admin.action(description="Mark as Suppressed")
     def mark_suppressed(self, request, queryset):
-        """Mark selected incidents as suppressed."""
-        queryset.update(status=Incident.Status.SUPPRESSED)
+        queryset.update(status=Incident.Status.SUPPRESSED, resolved_at=None)
 
-    mark_suppressed.short_description = "Mark as Suppressed"
+
+class RequestDocumentInline(admin.TabularInline):
+    model = RequestDocument
+    extra = 0
+    can_delete = False
+    fields = ["direction", "field_name", "file_name", "content_type", "size", "sha256", "stored", "error"]
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(RequestActivity)
 class RequestActivityAdmin(admin.ModelAdmin):
-    """Admin interface for RequestActivity model."""
-
     list_display = [
         "created_at",
         "method",
@@ -202,23 +197,12 @@ class RequestActivityAdmin(admin.ModelAdmin):
         "request_id",
         "response_time_ms",
     ]
-    list_filter = [
-        "method",
-        "http_status",
-        ("created_at", admin.DateFieldListFilter),
-        "action",
-        "is_authenticated",
-    ]
-    search_fields = [
-        "path",
-        "request_id",
-        "user__username",
-        "user__email",
-        "ip_address",
-        "custom_action",
-        "view_name",
-        "route_name",
-    ]
+    list_filter = ["method", "http_status", ("created_at", admin.DateFieldListFilter), "action", "is_authenticated"]
+    list_select_related = ["user"]
+    show_full_result_count = False
+    date_hierarchy = "created_at"
+    search_fields = ["path", "request_id", "ip_address", "custom_action", "view_name", "route_name"]
+    inlines = [RequestDocumentInline]
     readonly_fields = [
         "id",
         "created_at",
@@ -239,6 +223,7 @@ class RequestActivityAdmin(admin.ModelAdmin):
         "object_id",
         "formatted_request_headers",
         "formatted_request_body",
+        "document_list",
         "formatted_response_headers",
         "formatted_response_body",
         "action",
@@ -298,6 +283,7 @@ class RequestActivityAdmin(admin.ModelAdmin):
                 "fields": (
                     "formatted_request_headers",
                     "formatted_request_body",
+                    "document_list",
                 ),
                 "classes": ("collapse",),
             },
@@ -337,155 +323,102 @@ class RequestActivityAdmin(admin.ModelAdmin):
         ),
     )
 
+    # Activity rows are an audit trail: read-only, deletable by superusers.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(request.user.is_superuser)
+
+    def get_urls(self):
+        urls = [
+            path(
+                "document/<int:document_id>/download/",
+                self.admin_site.admin_view(self.download_document),
+                name="django_blackbox_requestdocument_download",
+            ),
+        ]
+        return urls + super().get_urls()
+
+    def download_document(self, request, document_id):
+        if not can_download_documents(request.user):
+            raise PermissionDenied
+        document = get_object_or_404(RequestDocument, pk=document_id)
+        if not document.stored or not document.storage_key:
+            raise Http404("This document was not stored.")
+        try:
+            handle = get_document_storage().open(document.storage_key, "rb")
+        except (FileNotFoundError, OSError) as exc:
+            raise Http404("The stored file is missing.") from exc
+        response = FileResponse(
+            handle,
+            as_attachment=True,
+            filename=document.file_name or f"document-{document.pk}",
+            content_type="application/octet-stream",
+        )
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        return response
+
+    @admin.display(description="Path")
     def path_truncated(self, obj):
-        """Display truncated path."""
-        if len(obj.path) > 50:
-            return f"{obj.path[:47]}..."
-        return obj.path
+        return _truncate(obj.path)
 
-    path_truncated.short_description = "Path"
+    @admin.display(description="Documents")
+    def document_list(self, obj):
+        # Links are shown to every admin viewer; the download view itself
+        # enforces DOCUMENT_ACCESS_CALLABLE.
+        documents = list(obj.documents.all())
+        if not documents:
+            return "-"
+        parts = []
+        for doc in documents:
+            label = f"{doc.direction}: {doc.file_name or '(unnamed)'} ({doc.size or 0} bytes)"
+            if doc.stored:
+                url = reverse(
+                    f"{self.admin_site.name}:django_blackbox_requestdocument_download",
+                    args=[doc.pk],
+                )
+                parts.append(format_html('<a href="{}">{}</a>', url, label))
+            else:
+                parts.append(format_html("{} - not stored", label))
+        return format_html_join(format_html("<br>"), "{}", ((p,) for p in parts))
 
+    @admin.display(description="Request Headers")
     def formatted_request_headers(self, obj):
-        """Display formatted request headers."""
-        if not obj.request_headers:
-            return "-"
-        
-        formatted = "\n".join(f"{k}: {v}" for k, v in obj.request_headers.items())
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(_headers_text(obj.request_headers))
 
-    formatted_request_headers.short_description = "Request Headers"
-
+    @admin.display(description="Request Body")
     def formatted_request_body(self, obj):
-        """Display formatted request body."""
-        if not obj.request_body:
-            return "-"
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto; white-space: pre-wrap;">{}</pre>',
-            mark_safe(obj.request_body),
-        )
-        return html
+        return _pre(obj.request_body)
 
-    formatted_request_body.short_description = "Request Body"
-
+    @admin.display(description="Response Headers")
     def formatted_response_headers(self, obj):
-        """Display formatted response headers."""
-        if not obj.response_headers:
-            return "-"
-        
-        formatted = "\n".join(f"{k}: {v}" for k, v in obj.response_headers.items())
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(_headers_text(obj.response_headers))
 
-    formatted_response_headers.short_description = "Response Headers"
-
+    @admin.display(description="Response Body")
     def formatted_response_body(self, obj):
-        """Display formatted response body."""
-        if not obj.response_body:
-            return "-"
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto; white-space: pre-wrap;">{}</pre>',
-            mark_safe(obj.response_body),
-        )
-        return html
+        return _pre(obj.response_body)
 
-    formatted_response_body.short_description = "Response Body"
-
+    @admin.display(description="Instance Before")
     def formatted_instance_before(self, obj):
-        """Display formatted instance before state."""
-        if not obj.instance_before:
-            return "-"
-        
-        try:
-            formatted = json.dumps(obj.instance_before, indent=2, ensure_ascii=False)
-        except (TypeError, ValueError):
-            formatted = str(obj.instance_before)
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(obj.instance_before)
 
-    formatted_instance_before.short_description = "Instance Before"
-
+    @admin.display(description="Instance After")
     def formatted_instance_after(self, obj):
-        """Display formatted instance after state."""
-        if not obj.instance_after:
-            return "-"
-        
-        try:
-            formatted = json.dumps(obj.instance_after, indent=2, ensure_ascii=False)
-        except (TypeError, ValueError):
-            formatted = str(obj.instance_after)
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(obj.instance_after)
 
-    formatted_instance_after.short_description = "Instance After"
-
+    @admin.display(description="Instance Diff")
     def formatted_instance_diff(self, obj):
-        """Display formatted instance diff."""
-        if not obj.instance_diff:
-            return "-"
-        
-        try:
-            formatted = json.dumps(obj.instance_diff, indent=2, ensure_ascii=False)
-        except (TypeError, ValueError):
-            formatted = str(obj.instance_diff)
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(obj.instance_diff)
 
-    formatted_instance_diff.short_description = "Instance Diff"
-
+    @admin.display(description="Custom Payload")
     def formatted_custom_payload(self, obj):
-        """Display formatted custom payload."""
-        if not obj.custom_payload:
-            return "-"
-        
-        try:
-            formatted = json.dumps(obj.custom_payload, indent=2, ensure_ascii=False)
-        except (TypeError, ValueError):
-            formatted = str(obj.custom_payload)
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
+        return _pre(obj.custom_payload)
 
-    formatted_custom_payload.short_description = "Custom Payload"
-
+    @admin.display(description="Extra")
     def formatted_extra(self, obj):
-        """Display formatted extra metadata."""
-        if not obj.extra:
-            return "-"
-        
-        try:
-            formatted = json.dumps(obj.extra, indent=2, ensure_ascii=False)
-        except (TypeError, ValueError):
-            formatted = str(obj.extra)
-        
-        html = format_html(
-            '<pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto; max-height: 300px; overflow-y: auto;">{}</pre>',
-            mark_safe(formatted),
-        )
-        return html
-
-    formatted_extra.short_description = "Extra Metadata"
-
+        return _pre(obj.extra)

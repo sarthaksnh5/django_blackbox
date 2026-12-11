@@ -1,68 +1,93 @@
 """
 Core services for creating incidents and building error responses.
 """
+from __future__ import annotations
+
+import json
+import logging
 import random
 import traceback
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 from django.db import IntegrityError
 from django.http import JsonResponse
-from django.utils import timezone
 
 from django_blackbox.conf import get_conf
 from django_blackbox.models import Incident
-from django_blackbox.request_id import get_request_id, new_request_id
+from django_blackbox.payload import unwrap_request
+from django_blackbox.request_id import new_request_id
 from django_blackbox.utils import (
     collect_request_meta,
     compute_signature,
-    extract_ip_address,
-    resolve_user,
     safe_log_to_file,
     should_capture_status_code,
 )
 
+logger = logging.getLogger(__name__)
+
+from django_blackbox.constants import INCIDENT_ATTR, INCIDENT_FLAG, STACKTRACE_ATTR  # noqa: E402
+
+_MAX_CREATE_ATTEMPTS = 5
+
 
 def _json_500(message: str, incident_id: str | None, status: int = 500) -> JsonResponse:
-    """
-    Build a JSON 500 error response.
-    
-    Args:
-        message: The error message to display.
-        incident_id: The incident ID to include in the response.
-        status: The HTTP status code.
-        
-    Returns:
-        JsonResponse: A JSON error response.
-    """
+    """JSON error response carrying the incident ID."""
     config = get_conf()
-    
-    # Determine response status
     response_status = status
     if config.RETURN_400_INSTEAD_OF_500 and status >= 500:
         response_status = 400
-    
-    # Build response body
+
     if config.CUSTOM_ERROR_FORMAT:
-        # Use custom error format if configured
-        body = config.CUSTOM_ERROR_FORMAT.copy()
-        # Replace placeholder with incident_id
-        for key, value in body.items():
+        body = {}
+        for key, value in config.CUSTOM_ERROR_FORMAT.items():
             if isinstance(value, str) and incident_id:
-                body[key] = value.replace('<incident_id>', str(incident_id))
-            if '<incident_id>' in str(value) and incident_id:
-                body[key] = str(value).replace('<incident_id>', str(incident_id))
-        # Add incident_id to the body
+                value = value.replace("<incident_id>", str(incident_id))
+            body[key] = value
         if "incident_id" not in body and incident_id:
             body["incident_id"] = str(incident_id)
     else:
-        # Default format
-        body: dict[str, Any] = {"detail": message}
-        
+        body = {"detail": message}
         if config.INCLUDE_INCIDENT_ID_IN_BODY and incident_id:
             body["incident_id"] = str(incident_id)
-    
+
     return JsonResponse(body, status=response_status)
+
+
+def mark_incident(request: Any, incident: Any) -> None:
+    """Record on the Django request (and the DRF wrapper) that an incident exists."""
+    targets = [request]
+    django_request = unwrap_request(request)
+    if django_request is not request:
+        targets.append(django_request)
+    for target in targets:
+        try:
+            setattr(target, INCIDENT_FLAG, True)
+            setattr(target, INCIDENT_ATTR, incident)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def incident_already_captured(request: Any) -> bool:
+    return bool(
+        getattr(request, INCIDENT_FLAG, False)
+        or getattr(unwrap_request(request), INCIDENT_FLAG, False)
+    )
+
+
+def is_client_error(exc: BaseException) -> bool:
+    """Exceptions Django itself turns into 4xx responses (404, 403, 400)."""
+    from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
+    from django.http import Http404
+
+    return isinstance(exc, (Http404, PermissionDenied, SuspiciousOperation, BadRequest))
+
+
+def exception_is_ignored(exception_class: str | None) -> bool:
+    if not exception_class:
+        return False
+    return any(exception_class.startswith(prefix) for prefix in get_conf().IGNORE_EXCEPTIONS)
 
 
 def _should_capture(
@@ -70,43 +95,29 @@ def _should_capture(
     exception_class: str | None = None,
     http_status: int | None = None,
 ) -> bool:
-    """
-    Determine if an incident should be captured based on configuration.
-    
-    Args:
-        request: The Django request object.
-        exception_class: The exception class name (if any).
-        http_status: The HTTP status code (if any).
-        
-    Returns:
-        bool: True if the incident should be captured.
-    """
+    """Apply ENABLED, IGNORE_PATHS, IGNORE_EXCEPTIONS, status rules and sampling."""
     config = get_conf()
-    
-    # Check if enabled
     if not config.ENABLED:
         return False
-    
-    # Check if path should be ignored
-    for pattern in config._compiled_ignore_paths:
-        if pattern.search(request.path):
-            return False
-    
-    # Check if exception should be ignored
-    if exception_class:
-        for ignored in config.IGNORE_EXCEPTIONS:
-            if exception_class.startswith(ignored):
-                return False
-    
-    # Check HTTP status (only capture 5xx)
-    if http_status is not None and not (500 <= http_status < 600):
+    path = getattr(unwrap_request(request), "path", "") or ""
+    if any(p.search(path) for p in config._compiled_ignore_paths):
         return False
-    
-    # Check sampling rate
-    if random.random() >= config.SAMPLE_RATE:
+    if exception_is_ignored(exception_class):
         return False
-    
+    if http_status is not None and not should_capture_status_code(http_status):
+        return False
+    if config.SAMPLE_RATE < 1.0 and random.random() >= config.SAMPLE_RATE:
+        return False
     return True
+
+
+def _fallback_incident(request_id: uuid.UUID) -> SimpleNamespace:
+    # Not in the database, but still a value support can grep the fallback file for.
+    return SimpleNamespace(
+        incident_id=f"INCIDENT-UNSAVED-{uuid.uuid4().hex[:8].upper()}",
+        request_id=request_id,
+        pk=None,
+    )
 
 
 def safe_persist_incident(
@@ -116,322 +127,200 @@ def safe_persist_incident(
     exception_message: str | None,
     stacktrace: str | None,
     dedup_hash: str,
-) -> Incident:
-    """
-    Safely persist an incident to the database with fallback logging.
-    
-    Args:
-        meta: Request metadata dictionary.
-        http_status: The HTTP status code.
-        exception_class: The exception class name (or None).
-        exception_message: The exception message (or None).
-        stacktrace: The stacktrace (or None).
-        dedup_hash: The deduplication hash.
-        
-    Returns:
-        Incident: The created or updated incident.
-    """
+) -> Any:
+    """Create or increment an incident; on database failure write the fallback file."""
     config = get_conf()
-    
-    # Get request ID from meta or generate new one
+    from django_blackbox.payload import clean_text
+
     request_id_str = meta.get("request_id") or new_request_id()
     try:
-        request_id = uuid.UUID(request_id_str)
+        request_id = uuid.UUID(str(request_id_str))
     except (ValueError, TypeError):
         request_id = uuid.uuid4()
-    
-    # incident_id is generated inside create_or_increment when creating (to avoid races)
-    incident_id = Incident.generate_incident_id()
 
-    # If no stacktrace but we have an exception message that looks like a stacktrace,
-    # make sure it's stored in the stacktrace field
-    if not stacktrace and exception_message and len(exception_message) > 200 and "Traceback" in exception_message:
+    if not stacktrace and exception_message and "Traceback" in exception_message:
         stacktrace = exception_message
 
-    # Prepare defaults for create_or_increment
     defaults = {
         "request_id": request_id,
-        "incident_id": incident_id,
         "status": Incident.Status.OPEN,
         "http_status": http_status,
-        "method": meta.get("method", "GET"),
-        "path": meta.get("path", ""),
-        "query_string": meta.get("query_string", ""),
+        "method": (meta.get("method") or "GET")[:10],
+        "path": clean_text(meta.get("path", "")),
+        "query_string": clean_text(meta.get("query_string", "")),
         "user_id": meta.get("user_id"),
         "session_key": meta.get("session_key"),
         "ip_address": meta.get("ip_address"),
-        "user_agent": meta.get("user_agent"),
+        "user_agent": clean_text(meta.get("user_agent")),
         "headers": meta.get("headers", {}),
-        "body_preview": meta.get("body_preview"),
+        "body_preview": clean_text(meta.get("body_preview")),
         "content_type": meta.get("content_type"),
         "exception_class": exception_class,
-        "exception_message": exception_message,
-        "stacktrace": stacktrace,
-        "occurred_at": timezone.now(),
+        "exception_message": clean_text(exception_message),
+        "stacktrace": clean_text(stacktrace),
         "dedup_hash": dedup_hash,
         "occurrence_count": 1,
     }
-    
+
+    manager = Incident.objects.db_manager(config.DATABASE_ALIAS)
     try:
-        max_attempts = 3
-        for attempt in range(max_attempts):
+        for attempt in range(_MAX_CREATE_ATTEMPTS):
             try:
-                incident, created = Incident.objects.create_or_increment(
+                incident, _created = manager.create_or_increment(
                     signature=dedup_hash,
                     defaults=defaults,
                     window_seconds=config.DEDUP_WINDOW_SECONDS,
                 )
                 return incident
-            except IntegrityError as e:
-                # Duplicate incident_id (race): retry; manager generates id inside transaction
-                if "incident_id" in str(e) and attempt < max_attempts - 1:
+            except IntegrityError as exc:
+                # Another worker took the same INCIDENT-<n>; try the next one.
+                if "incident_id" in str(exc) and attempt < _MAX_CREATE_ATTEMPTS - 1:
                     continue
                 raise
-    except Exception as e:
-        # Fallback logging
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.error(f"Failed to persist incident to database: {e}")
-        
-        # Log to file
+    except Exception as exc:  # noqa: BLE001 - capture must never fail the request
+        incident = _fallback_incident(request_id)
+        logger.error("Failed to persist incident to database: %s", exc)
         safe_log_to_file({
             "request_id": str(request_id),
-            "incident_id": str(incident_id),
+            "incident_id": incident.incident_id,
+            "method": meta.get("method"),
             "path": meta.get("path"),
             "http_status": http_status,
             "exception_class": exception_class,
             "exception_message": exception_message,
-            "persist_error": str(e),
+            "persist_error": str(exc),
         })
-        
-        # Return a minimal incident-like object
-        from types import SimpleNamespace
-        incident = SimpleNamespace()
-        incident.incident_id = incident_id
-        incident.request_id = request_id
         return incident
+    return _fallback_incident(request_id)
 
 
-def log_exception_and_build_response(request: Any, exc: Exception) -> JsonResponse | None:
-    """
-    Log an exception as an incident and build an appropriate response.
-    
-    Args:
-        request: The Django request object.
-        exc: The exception that occurred.
-        
-    Returns:
-        JsonResponse | None: A JSON response if configured, None otherwise.
-    """
+def _format_stacktrace(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def capture_exception(request: Any, exc: BaseException, http_status: int = 500) -> Any:
+    """Create (or count) an incident for ``exc``. Returns the incident."""
     config = get_conf()
-    
-    # Check if we should capture this
     exception_class = f"{exc.__class__.__module__}.{exc.__class__.__name__}"
-    if not _should_capture(request, exception_class=exception_class):
-        return None
-    
-    # Collect metadata
     meta = collect_request_meta(request)
-    
-    # Capture exception details
-    exception_message = str(exc) if exc else None
-    stacktrace = None
-    if config.CAPTURE_STACKTRACE:
-        stacktrace = "".join(
-            traceback.format_exception(type(exc), exc, exc.__traceback__)
-        )
-    
-    # Compute signature
-    signature = compute_signature(exception_class, meta["path"], exception_message or "")
-    
-    # Persist incident
+    exception_message = str(exc)
+    stacktrace = _format_stacktrace(exc) if config.CAPTURE_STACKTRACE else None
+    signature = compute_signature(exception_class, meta["path"], exception_message)
     incident = safe_persist_incident(
         meta=meta,
-        http_status=500,
+        http_status=http_status,
         exception_class=exception_class,
         exception_message=exception_message,
         stacktrace=stacktrace,
         dedup_hash=signature,
     )
-    
-    # Mark that we've created an incident for this request
-    request._django_blackbox_incident_created = True
-    
-    # If RETURN_400_INSTEAD_OF_500 is enabled, always return a response
-    if config.RETURN_400_INSTEAD_OF_500:
-        # Always return JSON response with custom format
-        resp = _json_500(
-            config.GENERIC_ERROR_MESSAGE, 
-            incident.incident_id, 
-            status=500
-        )
-        
-        # Add headers
-        if config.ADD_REQUEST_ID_HEADER and meta["request_id"]:
-            resp["X-Request-ID"] = meta["request_id"]
-        if config.ADD_INCIDENT_ID_HEADER:
-            resp["X-Incident-ID"] = incident.incident_id
-        
-        return resp
-    
-    # Otherwise, check if we should return a JSON response
-    if not config.EXPOSE_JSON_ERROR_BODY:
+    mark_incident(request, incident)
+    return incident
+
+
+def decorate_response(response: Any, request_id: str | None, incident: Any) -> Any:
+    config = get_conf()
+    if config.ADD_REQUEST_ID_HEADER and request_id:
+        response["X-Request-ID"] = request_id
+    if config.ADD_INCIDENT_ID_HEADER and incident is not None:
+        response["X-Incident-ID"] = incident.incident_id
+    return response
+
+
+def log_exception_and_build_response(request: Any, exc: Exception) -> JsonResponse | None:
+    """Capture an exception raised by a view and maybe build a JSON response."""
+    config = get_conf()
+    if is_client_error(exc):
         return None
-    
-    # Check if JSON is appropriate
-    accept = request.META.get("HTTP_ACCEPT", "")
-    is_json_request = "application/json" in accept.lower()
-    
-    if not is_json_request:
+    exception_class = f"{exc.__class__.__module__}.{exc.__class__.__name__}"
+    if not _should_capture(request, exception_class=exception_class):
         return None
-    
-    # Build JSON response
+
+    incident = capture_exception(request, exc)
+    logger.error(
+        "Unhandled exception in %s (incident %s)",
+        getattr(unwrap_request(request), "path", ""),
+        incident.incident_id,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    request_id = getattr(unwrap_request(request), "django_blackbox_request_id", None)
+
+    if not config.RETURN_400_INSTEAD_OF_500:
+        if not config.EXPOSE_JSON_ERROR_BODY:
+            return None
+        accept = unwrap_request(request).META.get("HTTP_ACCEPT", "")
+        if "application/json" not in accept.lower():
+            return None
+
     resp = _json_500(config.GENERIC_ERROR_MESSAGE, incident.incident_id, status=500)
-    
-    # Add headers
-    if config.ADD_REQUEST_ID_HEADER and meta["request_id"]:
-        resp["X-Request-ID"] = meta["request_id"]
-    if config.ADD_INCIDENT_ID_HEADER:
-        resp["X-Incident-ID"] = incident.incident_id
-    
-    return resp
+    return decorate_response(resp, request_id, incident)
+
+
+def _message_from_response(response: Any, config) -> tuple[str | None, str | None]:
+    """(message, stacktrace) carried by an error response, if any."""
+    stacktrace = getattr(response, STACKTRACE_ATTR, None)
+    message = None
+    data = getattr(response, "data", None)
+    if not isinstance(data, dict):
+        try:
+            data = json.loads(response.content.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            data = None
+    if isinstance(data, dict):
+        for key in ("detail", "error", "error_message", "message"):
+            value = data.get(key)
+            if value and str(value) != config.GENERIC_ERROR_MESSAGE:
+                message = str(value)
+                break
+        # Responses built with the pre-0.2 helpers carried the stacktrace in the body.
+        if not stacktrace and isinstance(data.get("stacktrace"), str):
+            stacktrace = data["stacktrace"]
+    elif not getattr(response, "streaming", False):
+        try:
+            text = response.content.decode("utf-8", errors="ignore")
+            if text and len(text) < 1000:
+                message = text
+        except Exception:  # noqa: BLE001
+            pass
+    return message, stacktrace
 
 
 def log_5xx_response_and_decorate(request: Any, response: Any) -> Any:
-    """
-    Log a 5xx HTTP response and decorate with headers.
-    
-    Args:
-        request: The Django request object.
-        response: The HTTP response object.
-        
-    Returns:
-        Any: The response with added headers or custom response if configured.
-    """
+    """Capture an error response returned by a view and add incident headers."""
     config = get_conf()
-    
-    # Check if enabled
-    if not config.ENABLED:
+    if not config.ENABLED or incident_already_captured(request):
         return response
-    
-    # Skip if incident was already created
-    if hasattr(request, '_django_blackbox_incident_created'):
-        return response
-    
-    # Check status code
+
     status_code = getattr(response, "status_code", 200)
-    
-    # Check if this status code should be captured based on configuration
-    if not should_capture_status_code(status_code):
+    exc_info = getattr(unwrap_request(request), "_django_blackbox_exception_info", None)
+    raised_class = None
+    if exc_info and exc_info[0] is not None:
+        raised_class = f"{exc_info[0].__module__}.{exc_info[0].__name__}"
+    if not _should_capture(request, exception_class=raised_class, http_status=status_code):
         return response
-    
-    # Check if we should capture this (sample rate, ignore paths, etc.)
-    if not _should_capture(request, http_status=status_code):
-        return response
-    
-    # Only capture if explicitly enabled
+
+    request_id = getattr(unwrap_request(request), "django_blackbox_request_id", None)
     if not config.CAPTURE_RESPONSE_5XX:
-        # Still add headers
-        if config.ADD_REQUEST_ID_HEADER:
-            rid = get_request_id()
-            if rid:
-                response["X-Request-ID"] = rid
-        return response
-    
-    # Collect metadata
+        return decorate_response(response, request_id, None)
+
     meta = collect_request_meta(request)
-    
-    # Try to get exception info from request (stored in process_exception)
     exception_class = None
-    exception_message = f"HTTP {status_code}"
     stacktrace = None
-    original_message = None
-    
-    # Check if we have stored exception info on the request
-    if hasattr(request, '_django_blackbox_exception_info'):
-        import traceback
-        exc_type, exc_value, exc_tb = request._django_blackbox_exception_info
-        if exc_type is not None:
-            exception_class = f"{exc_type.__module__}.{exc_type.__name__}"
-            exception_message = str(exc_value) if exc_value else f"HTTP {status_code}"
-            original_message = exception_message
-            if exc_tb is not None:
-                stacktrace = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-    
-    # If no stored exception, try to extract exception details from the response body
-    except_type_from_request = None
-    if hasattr(request, '_django_blackbox_exception_info'):
-        try:
-            import sys
-            exc_info = sys.exc_info()
-            if exc_info[0] is not None:
-                except_type_from_request = f"{exc_info[0].__module__}.{exc_info[0].__name__}"
-        except:
-            pass
-    
-    try:
-        # Try to get the response content
-        if hasattr(response, 'data') and isinstance(response.data, dict):
-            # DRF Response with data dict
-            detail = response.data.get('detail', '')
-            if detail and detail != config.GENERIC_ERROR_MESSAGE:
-                exception_message = detail
-                original_message = detail
-            # Check if stacktrace was included in the response
-            if 'stacktrace' in response.data:
-                stacktrace = response.data['stacktrace']
-        elif hasattr(response, 'content'):
-            # Try to decode JSON from content
-            import json
-            try:
-                content = response.content.decode('utf-8')
-                data = json.loads(content)
-                detail = data.get('detail', '')
-                if detail and detail != config.GENERIC_ERROR_MESSAGE:
-                    exception_message = detail
-                    original_message = detail
-                # Check for stacktrace in response
-                if 'stacktrace' in data:
-                    stacktrace = data['stacktrace']
-                else:
-                    # Try to get any error message from the data
-                    for key in ['error', 'error_message', 'message']:
-                        if key in data and data[key] and str(data[key]) != config.GENERIC_ERROR_MESSAGE:
-                            exception_message = str(data[key])
-                            original_message = str(data[key])
-                            break
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Not JSON, try as plain text
-                if response.content:
-                    content = response.content.decode('utf-8', errors='ignore')
-                    if len(content) < 1000:  # Only use if reasonable size
-                        exception_message = content
-                        original_message = content
-    except Exception:
-        # If extraction fails, use default
-        pass
-    
-    # Try to infer exception class from message if not already set
-    if not exception_class:
-        # First check if we have it from request
-        if except_type_from_request:
-            exception_class = except_type_from_request
-        elif exception_message:
-            # Try to extract the exception type from the message
-            if "'" in exception_message and "object has no attribute" in exception_message:
-                exception_class = "builtins.AttributeError"
-            elif "does not exist" in exception_message:
-                exception_class = "django.core.exceptions.ValidationError"
-            # Add more patterns as needed
-    
-    # If we have a stacktrace but no original message, use the stacktrace as the exception message
-    if stacktrace and not original_message:
-        exception_message = stacktrace
-    
-    # Compute signature using extracted message
+    exception_message = f"HTTP {status_code}"
+
+    if exc_info and exc_info[0] is not None:
+        exc_type, exc_value, exc_tb = exc_info
+        exception_class = f"{exc_type.__module__}.{exc_type.__name__}"
+        exception_message = str(exc_value) if exc_value else exception_message
+        if exc_tb is not None:
+            stacktrace = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    else:
+        message, response_stack = _message_from_response(response, config)
+        if message:
+            exception_message = message
+        stacktrace = response_stack
+
     signature = compute_signature(exception_class, meta["path"], exception_message)
-    
-    # Persist incident
     incident = safe_persist_incident(
         meta=meta,
         http_status=status_code,
@@ -440,30 +329,9 @@ def log_5xx_response_and_decorate(request: Any, response: Any) -> Any:
         stacktrace=stacktrace,
         dedup_hash=signature,
     )
-    
-    # Mark that we've created an incident for this request
-    request._django_blackbox_incident_created = True
-    
-    # If we need to return 400 instead of 500, replace the response
-    if config.RETURN_400_INSTEAD_OF_500:
-        # Create custom response
-        resp = _json_500(
-            config.GENERIC_ERROR_MESSAGE,
-            incident.incident_id,
-            status=500
-        )
-        # Add headers
-        if config.ADD_REQUEST_ID_HEADER and meta["request_id"]:
-            resp["X-Request-ID"] = meta["request_id"]
-        if config.ADD_INCIDENT_ID_HEADER:
-            resp["X-Incident-ID"] = incident.incident_id
-        return resp
-    
-    # Otherwise just add headers
-    if config.ADD_REQUEST_ID_HEADER and meta["request_id"]:
-        response["X-Request-ID"] = meta["request_id"]
-    if config.ADD_INCIDENT_ID_HEADER:
-        response["X-Incident-ID"] = incident.incident_id
-    
-    return response
+    mark_incident(request, incident)
 
+    if config.RETURN_400_INSTEAD_OF_500 and status_code >= 500:
+        resp = _json_500(config.GENERIC_ERROR_MESSAGE, incident.incident_id, status=500)
+        return decorate_response(resp, meta["request_id"], incident)
+    return decorate_response(response, meta["request_id"], incident)

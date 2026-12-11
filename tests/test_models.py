@@ -62,7 +62,6 @@ class IncidentModelTest(TestCase):
             signature="test_signature",
             defaults={
                 "request_id": uuid.uuid4(),
-                "incident_id": uuid.uuid4(),
                 "status": Incident.Status.OPEN,
                 "http_status": 500,
                 "method": "GET",
@@ -88,15 +87,15 @@ class IncidentModelTest(TestCase):
             method="GET",
             path="/test",
             dedup_hash="test_signature",
-            occurred_at=timezone.now() - timedelta(seconds=500),
         )
+        # occurred_at is auto_now_add, so age the row with an update.
+        Incident.objects.filter(pk=incident.pk).update(occurred_at=timezone.now() - timedelta(seconds=500))
         
         # Try to dedupe within 300 second window
         incident2, created = Incident.objects.create_or_increment(
             signature="test_signature",
             defaults={
                 "request_id": uuid.uuid4(),
-                "incident_id": uuid.uuid4(),
                 "status": Incident.Status.OPEN,
                 "http_status": 500,
                 "method": "GET",

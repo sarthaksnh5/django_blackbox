@@ -4,13 +4,14 @@ Data models for server incidents.
 import uuid
 from datetime import timedelta
 
+import django
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.db import models, transaction
+from django.db.models import Max
+from django.db.models.functions import Cast, Substr
 from django.utils import timezone
-
-from django_blackbox.conf import get_conf
 
 try:
     from django.contrib.postgres.fields import ArrayField
@@ -19,8 +20,27 @@ except ImportError:
     ArrayField = None
 
 
+INCIDENT_PREFIX = "INCIDENT-"
+
+
+def next_incident_number(queryset) -> int:
+    """Highest INCIDENT-<n> number in ``queryset`` plus one.
+
+    Compares the numeric part, so INCIDENT-10000 sorts after INCIDENT-9999
+    (a text sort would not, and every new ID after 9999 would collide).
+    """
+    result = (
+        queryset.filter(incident_id__regex=r"^INCIDENT-[0-9]+$")
+        .annotate(
+            _num=Cast(Substr("incident_id", len(INCIDENT_PREFIX) + 1), output_field=models.BigIntegerField())
+        )
+        .aggregate(highest=Max("_num"))
+    )
+    return (result["highest"] or 0) + 1
+
+
 class IncidentManager(models.Manager):
-    """Custom manager for Incident model with deduplication support."""
+    """Manager for Incident with deduplication support."""
 
     def create_or_increment(
         self,
@@ -29,56 +49,44 @@ class IncidentManager(models.Manager):
         window_seconds: int = 300,
     ) -> tuple["Incident", bool]:
         """
-        Create a new incident or increment the count of an existing one.
-        
-        This method implements deduplication by checking if an incident with
-        the same signature occurred within the specified time window.
-        
-        Args:
-            signature: The deduplication hash signature.
-            defaults: Dictionary of default values for creating a new incident.
-            window_seconds: Time window in seconds to check for duplicate incidents.
-            
-        Returns:
-            tuple: (Incident instance, created: bool)
+        Create an incident, or count another occurrence of a recent open one.
+
+        An OPEN incident with the same signature seen within
+        ``window_seconds`` gets its occurrence count increased instead of a
+        new row. New incidents get the next INCIDENT-<n> ID; a concurrent
+        insert of the same ID raises IntegrityError, which the caller retries.
         """
-        with transaction.atomic():
-            # Look for existing incident within the time window
+        alias = self.db
+        with transaction.atomic(using=alias):
             since = timezone.now() - timedelta(seconds=window_seconds)
-            
-            existing = self.filter(
-                dedup_hash=signature,
-                occurred_at__gte=since,
-                status="OPEN",
-            ).select_for_update().first()
-            
+            existing = (
+                self.filter(dedup_hash=signature, occurred_at__gte=since, status=Incident.Status.OPEN)
+                .order_by("-occurred_at")
+                .select_for_update()
+                .first()
+            )
             if existing:
-                # Increment occurrence count and update timestamp
                 existing.occurrence_count += 1
                 existing.occurred_at = timezone.now()
-                # Update some fields if provided in defaults
-                for key in ["exception_message", "path", "ip_address"]:
-                    if key in defaults and getattr(existing, key, None) != defaults[key]:
+                for key in ("exception_message", "path", "ip_address"):
+                    if key in defaults:
                         setattr(existing, key, defaults[key])
-                existing.save(update_fields=["occurrence_count", "occurred_at", "exception_message", "path", "ip_address"])
+                existing.save(
+                    update_fields=["occurrence_count", "occurred_at", "exception_message", "path", "ip_address"]
+                )
                 return existing, False
-            else:
-                # Create new incident: generate incident_id inside transaction with lock
-                # to avoid race where two workers both get the same "next" id.
-                defaults = dict(defaults)
-                last = self.filter(
-                    incident_id__startswith="INCIDENT-"
-                ).order_by("-incident_id").select_for_update().first()
-                if last:
-                    try:
-                        next_num = int(last.incident_id.split("-")[1]) + 1
-                    except (ValueError, IndexError):
-                        next_num = 1
-                else:
-                    next_num = 1
-                defaults["incident_id"] = f"INCIDENT-{next_num:04d}"
-                incident = self.create(**defaults)
-                return incident, True
+
+            defaults = dict(defaults)
+            defaults["incident_id"] = f"{INCIDENT_PREFIX}{next_incident_number(self.all()):04d}"
+            return self.create(**defaults), True
+
+
+def _status_constraint() -> models.CheckConstraint:
+    condition = models.Q(status__in=["OPEN", "ACKNOWLEDGED", "RESOLVED", "SUPPRESSED"])
+    # Django 5.1 renamed ``check`` to ``condition``; 6.0 removed ``check``.
+    if django.VERSION >= (5, 1):
+        return models.CheckConstraint(condition=condition, name="valid_status")
+    return models.CheckConstraint(check=condition, name="valid_status")
 
 
 class Incident(models.Model):
@@ -113,6 +121,7 @@ class Incident(models.Model):
     path = models.TextField(db_index=True)
     query_string = models.TextField(null=True, blank=True)
     user_id = models.TextField(null=True, blank=True, db_index=True)
+    # SHA-256 of the session key, never the key itself.
     session_key = models.CharField(max_length=64, null=True, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True, db_index=True)
     user_agent = models.TextField(null=True, blank=True)
@@ -149,43 +158,8 @@ class Incident(models.Model):
     
     @classmethod
     def generate_incident_id(cls) -> str:
-        """
-        Generate a human-readable incident ID in format INCIDENT-XXXX.
-        
-        Returns:
-            str: A sequential incident ID like "INCIDENT-0001"
-        """
-        try:
-            # Get the highest existing incident ID
-            last_incident = cls.objects.filter(
-                incident_id__startswith='INCIDENT-'
-            ).extra(
-                select={'num': "CAST(SPLIT_PART(incident_id, '-', 2) AS INTEGER)"}
-            ).order_by('-num').first()
-            
-            if last_incident and last_incident.incident_id.startswith('INCIDENT-'):
-                # Extract the number part
-                try:
-                    num_str = last_incident.incident_id.split('-')[1]
-                    next_num = int(num_str) + 1
-                except (ValueError, IndexError):
-                    next_num = 1
-            else:
-                next_num = 1
-            
-            return f"INCIDENT-{next_num:04d}"
-        except Exception:
-            # Fallback: try simple ordering
-            try:
-                last = cls.objects.filter(incident_id__startswith='INCIDENT-').order_by('incident_id').last()
-                if last:
-                    num_str = last.incident_id.split('-')[1]
-                    next_num = int(num_str) + 1
-                else:
-                    next_num = 1
-                return f"INCIDENT-{next_num:04d}"
-            except Exception:
-                return f"INCIDENT-{uuid.uuid4().hex[:4].upper()}"
+        """The next INCIDENT-<n> ID (informational; creation assigns its own)."""
+        return f"{INCIDENT_PREFIX}{next_incident_number(cls.objects.all()):04d}"
 
     class Meta:
         ordering = ["-occurred_at"]
@@ -194,13 +168,7 @@ class Incident(models.Model):
             models.Index(fields=["dedup_hash"]),
             models.Index(fields=["status", "-occurred_at"]),
         ]
-        # Partial index for open incidents (if database supports it)
-        constraints = [
-            models.CheckConstraint(
-                check=models.Q(status__in=["OPEN", "ACKNOWLEDGED", "RESOLVED", "SUPPRESSED"]),
-                name="valid_status",
-            ),
-        ]
+        constraints = [_status_constraint()]
 
     def __str__(self) -> str:
         """String representation."""
@@ -311,10 +279,50 @@ class RequestActivity(models.Model):
         return f"{self.method} {self.path} [{self.http_status}] ({self.request_id})"
 
 
+class RequestDocument(models.Model):
+    """
+    A file sent in a form request or returned as a response, for one
+    RequestActivity row.
+
+    The bytes live in DOCUMENT_STORAGE under ``storage_key``; this table only
+    holds metadata. Deleting the row (directly or through its activity) also
+    deletes the stored file.
+    """
+
+    class Direction(models.TextChoices):
+        REQUEST = "request", "Request"
+        RESPONSE = "response", "Response"
+
+    id = models.BigAutoField(primary_key=True)
+    activity = models.ForeignKey(
+        "django_blackbox.RequestActivity",
+        on_delete=models.CASCADE,
+        related_name="documents",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    direction = models.CharField(max_length=10, choices=Direction.choices)
+    field_name = models.CharField(max_length=255, blank=True)
+    file_name = models.CharField(max_length=255, blank=True)
+    content_type = models.CharField(max_length=255, blank=True)
+    size = models.BigIntegerField(null=True, blank=True)
+    sha256 = models.CharField(max_length=64, blank=True)
+    stored = models.BooleanField(default=False)
+    storage_key = models.CharField(max_length=512, blank=True)
+    error = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["id"]
+        permissions = [("download_requestdocument", "Can download stored request documents")]
+
+    def __str__(self):
+        return f"{self.direction}: {self.file_name or '(unnamed)'} ({self.size or 0} bytes)"
+
+
 # Explicit exports for public API
 __all__ = [
     "Incident",
     "RequestActivity",
+    "RequestDocument",
     "IncidentManager",
 ]
 

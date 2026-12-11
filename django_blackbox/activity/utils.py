@@ -1,55 +1,35 @@
 """
 Utility functions for activity logging.
 """
-import json
 from typing import Any
 
-from django.forms.models import model_to_dict
 
 
 def normalize_instance(instance: Any) -> dict:
     """
-    Normalize a model instance or dict to a serializable dict.
-    
-    Args:
-        instance: A Django model instance, dict, or other serializable object.
-        
-    Returns:
-        dict: A JSON-serializable dictionary.
+    A JSON-safe, redacted dict for a model instance, serializer, dict or object.
+
+    Model instances use only their loaded concrete fields (no deferred-field or
+    many-to-many queries) and leave out UNTRACKED_FIELDS.
     """
+    from django_blackbox.activity_tracking import _instance_to_dict
+    from django_blackbox.redaction import redact_value
+    from django_blackbox.utils import sanitize_for_json
+
     if instance is None:
         return {}
-    
-    # If already a dict, return as-is (but ensure it's JSON-serializable)
     if isinstance(instance, dict):
-        # Try to serialize to ensure it's valid JSON
-        try:
-            json.dumps(instance)
-            return instance
-        except (TypeError, ValueError):
-            # If not JSON-serializable, convert values
-            return {k: str(v) for k, v in instance.items()}
-    
-    # If it's a Django model instance, use model_to_dict
-    if hasattr(instance, "_meta"):
-        try:
-            return model_to_dict(instance)
-        except Exception:
-            # Fallback: convert to string representation
-            return {"__str__": str(instance)}
-    
-    # If it has a 'data' attribute (e.g., DRF serializer), use that
-    if hasattr(instance, "data"):
-        data = instance.data
-        if isinstance(data, dict):
-            return data
-    
-    # Try to convert to dict if it's a simple object
+        return redact_value(sanitize_for_json(instance))
+    if hasattr(instance, "_meta") and hasattr(instance, "pk"):
+        return _instance_to_dict(instance)
+    data = getattr(instance, "data", None)
+    if isinstance(data, dict):
+        return redact_value(sanitize_for_json(dict(data)))
     if hasattr(instance, "__dict__"):
-        return {k: str(v) for k, v in instance.__dict__.items()}
-    
-    # Last resort: convert to string
-    return {"__value__": str(instance)}
+        return redact_value(
+            sanitize_for_json({k: v for k, v in vars(instance).items() if not k.startswith("_")})
+        )
+    return {"__value__": sanitize_for_json(instance)}
 
 
 def compute_diff(instance_before: dict, instance_after: dict) -> dict:

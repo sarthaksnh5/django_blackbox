@@ -1,11 +1,10 @@
 """
 Views for the read-only API.
 """
-import json
+import shlex
 
-from rest_framework import viewsets
+from rest_framework import filters, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from django_blackbox.models import Incident, RequestActivity
@@ -23,124 +22,50 @@ class IncidentViewSet(viewsets.ReadOnlyModelViewSet):
     """
     
     queryset = Incident.objects.all()
-    serializer_class = IncidentSerializer    
-    permission_classes = DEFAULT_PERMISSION_CLASS
-    lookup_field = "request_id"  # Use incident_id instead of pk for lookups
+    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
+    search_fields = ["incident_id", "path", "exception_class"]
+    ordering_fields = ["occurred_at", "occurrence_count", "http_status"]
+    serializer_class = IncidentSerializer
+    permission_classes = [DEFAULT_PERMISSION_CLASS]
+    lookup_field = "request_id"
 
     @action(detail=True, methods=["get"])
     def curl(self, request, *args, **kwargs):
         """
-        Generate a complete curl command that reproduces the original request.
-        
-        Includes:
-        - HTTP method
-        - Full URL (path + query string)
-        - All headers (Authorization, Content-Type, etc.)
-        - Request body for POST/PUT/PATCH/DELETE methods
+        A curl command that reproduces the original request.
+
+        Redacted values stay redacted. Every argument is shell-quoted, so
+        pasting the command never runs anything stored in the incident.
         """
         incident = self.get_object()
-        
-        # Build base URL (assuming localhost for example, can be customized)
-        base_url = request.build_absolute_uri('/').rstrip('/')
+        base_url = request.build_absolute_uri("/").rstrip("/")
         url = f"{base_url}{incident.path}"
-        
-        # Add query string if present
         if incident.query_string:
-            # Check if path already has query params
-            separator = '&' if '?' in url else '?'
-            url = f"{url}{separator}{incident.query_string}"
-        
-        # Build curl command parts
-        curl_parts = ["curl"]
-        curl_parts.append("-X")
-        curl_parts.append(incident.method)
-        
-        # Track which headers we've added to avoid duplicates
-        added_headers = set()
-        
-        # Add headers
-        if incident.headers:
-            for header_name, header_value in incident.headers.items():
-                header_lower = header_name.lower()
-                # Skip host header as it's part of URL
-                if header_lower != 'host':
-                    curl_parts.append("-H")
-                    # Escape quotes in header values
-                    escaped_value = str(header_value).replace('"', '\\"')
-                    curl_parts.append(f'"{header_name}: {escaped_value}"')
-                    added_headers.add(header_lower)
-        
-        # Add body data for methods that typically send data
-        body_methods = ['POST', 'PUT', 'PATCH', 'DELETE']
-        if incident.method.upper() in body_methods and incident.body_preview:
-            # Use the stored content_type if available, otherwise infer from headers
-            content_type = incident.content_type
-            if not content_type and incident.headers:
-                content_type = incident.headers.get('Content-Type') or incident.headers.get('content-type')
-            content_type = (content_type or '').lower()
-            
-            # Format body based on content type
-            if 'application/json' in content_type:
-                # JSON body - try to parse and format, otherwise use as-is
-                try:
-                    body_data = json.loads(incident.body_preview)
-                    formatted_body = json.dumps(body_data, separators=(',', ':'))
-                except (json.JSONDecodeError, TypeError):
-                    # Not valid JSON, use as-is
-                    formatted_body = incident.body_preview
-                
-                # Add Content-Type header only if not already present
-                if 'content-type' not in added_headers:
-                    curl_parts.append("-H")
-                    curl_parts.append('"Content-Type: application/json"')
-                
-                curl_parts.append("-d")
-                # Escape the JSON body for shell safety
-                escaped_body = formatted_body.replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
-                curl_parts.append(f'"{escaped_body}"')
-                
-            elif 'application/x-www-form-urlencoded' in content_type:
-                # Form data
-                if 'content-type' not in added_headers:
-                    curl_parts.append("-H")
-                    curl_parts.append('"Content-Type: application/x-www-form-urlencoded"')
-                curl_parts.append("-d")
-                escaped_body = incident.body_preview.replace('"', '\\"')
-                curl_parts.append(f'"{escaped_body}"')
-                
-            elif 'multipart/form-data' in content_type:
-                # Multipart form - note that exact boundary is needed
-                if 'content-type' not in added_headers:
-                    # Use original content type if available, otherwise default
-                    original_ct = incident.content_type or 'multipart/form-data'
-                    curl_parts.append("-H")
-                    curl_parts.append(f'"Content-Type: {original_ct}"')
-                curl_parts.append("-d")
-                escaped_body = incident.body_preview.replace('"', '\\"')
-                curl_parts.append(f'"{escaped_body}"')
-                
-            else:
-                # Generic body data
-                if incident.content_type and 'content-type' not in added_headers:
-                    curl_parts.append("-H")
-                    curl_parts.append(f'"Content-Type: {incident.content_type}"')
-                curl_parts.append("-d")
-                # Escape special characters for shell
-                escaped_body = incident.body_preview.replace('"', '\\"').replace('\n', '\\n').replace('$', '\\$')
-                curl_parts.append(f'"{escaped_body}"')
-        
-        # Add URL (must be last)
-        curl_parts.append(url)
-        
-        # Join all parts
-        curl_command = " ".join(curl_parts)
-        
+            url = f"{url}{'&' if '?' in url else '?'}{incident.query_string}"
+
+        parts = ["curl", "-X", shlex.quote(incident.method)]
+        seen = set()
+        for name, value in (incident.headers or {}).items():
+            lowered = name.lower()
+            if lowered in ("host", "content-length"):
+                continue
+            parts += ["-H", shlex.quote(f"{name}: {value}")]
+            seen.add(lowered)
+
+        body_methods = ("POST", "PUT", "PATCH", "DELETE")
+        has_body = bool(incident.body_preview) and incident.method.upper() in body_methods
+        if has_body:
+            if incident.content_type and "content-type" not in seen:
+                parts += ["-H", shlex.quote(f"Content-Type: {incident.content_type}")]
+            parts += ["--data-raw", shlex.quote(incident.body_preview)]
+
+        parts.append(shlex.quote(url))
         return Response({
-            "curl": curl_command,
+            "curl": " ".join(parts),
             "method": incident.method,
             "url": url,
-            "headers_count": len(incident.headers) if incident.headers else 0,
-            "has_body": bool(incident.body_preview and incident.method.upper() in body_methods),
+            "headers_count": len(incident.headers or {}),
+            "has_body": has_body,
         })
 
 
@@ -153,9 +78,10 @@ class RequestActivityViewSet(viewsets.ReadOnlyModelViewSet):
     - GET /api/activities/{id}/          - Retrieve a specific activity
     """
     
-    queryset = RequestActivity.objects.all()
+    queryset = RequestActivity.objects.select_related("user", "content_type").prefetch_related("documents")
     serializer_class = RequestActivitySerializer
-    permission_classes = DEFAULT_PERMISSION_CLASS
+    permission_classes = [DEFAULT_PERMISSION_CLASS]
+    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = [
         "method",
         "http_status",
@@ -176,8 +102,6 @@ class RequestActivityViewSet(viewsets.ReadOnlyModelViewSet):
     search_fields = [
         "path",
         "request_id",
-        "user__username",
-        "user__email",
         "ip_address",
         "custom_action",
         "view_name",

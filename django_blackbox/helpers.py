@@ -1,74 +1,46 @@
 """
-Helper functions for django-blackbox.
+Helpers for views that catch an exception and still return a 500 response.
+
+The stacktrace is attached to the response object for django-blackbox to
+store. It is never put in the response body, so clients do not see it.
 """
+from __future__ import annotations
+
 import traceback
 from typing import Any
 
+from django_blackbox.constants import STACKTRACE_ATTR
 
-def add_stacktrace_to_response(response: Any, exception: Exception) -> None:
+
+def _format(exception: BaseException) -> str:
+    return "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
+
+
+def add_stacktrace_to_response(response: Any, exception: BaseException) -> Any:
     """
-    Add stacktrace to a DRF Response object so it can be captured by incident logging.
-    
-    This is useful when your view catches an exception and returns a Response.
-    The stacktrace will be automatically extracted and stored in the incident.
-    
-    Usage:
-        from django_blackbox.helpers import add_stacktrace_to_response
-        from rest_framework.response import Response
-        
+    Attach ``exception``'s stacktrace to ``response`` for incident capture.
+
+    Usage::
+
         try:
-            # your code
-            part.append({...})
+            ...
         except Exception as e:
-            response = Response({"detail": str(e)}, status=500)
-            add_stacktrace_to_response(response, e)
-            return response
-    
-    Args:
-        response: A DRF Response object
-        exception: The exception that was caught
+            response = Response({"detail": "Report generation failed."}, status=500)
+            return add_stacktrace_to_response(response, e)
     """
-    if hasattr(response, 'data') and isinstance(response.data, dict):
-        # Add stacktrace to response data
-        tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
-        response.data['stacktrace'] = tb
+    setattr(response, STACKTRACE_ATTR, _format(exception))
+    return response
 
 
-def create_error_response(message: str, exception: Exception) -> Any:
+def create_error_response(message: str, exception: BaseException, status: int = 500) -> Any:
     """
-    Create a Response with error message and stacktrace already included.
-    
-    This is a convenience function that creates a 500 response with both
-    the error message and stacktrace, ready to be captured by incident logging.
-    
-    Usage:
-        from django_blackbox.helpers import create_error_response
-        
-        try:
-            # your code
-            part.append({...})
-        except Exception as e:
-            return create_error_response(
-                f"An error occurred while generating the report: {e}",
-                e
-            )
-    
-    Args:
-        message: The error message to display
-        exception: The exception that was caught
-        
-    Returns:
-        Response: A DRF Response with status 500 containing message and stacktrace
+    A DRF 500 response with ``message`` as its detail; the stacktrace is kept
+    for the incident and not sent to the client.
+
+    Keep ``message`` generic: do not put ``str(exception)`` in it, because
+    internal error text then reaches the client.
     """
     from rest_framework.response import Response
-    
-    tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
-    
-    return Response(
-        {
-            "detail": message,
-            "stacktrace": tb
-        },
-        status=500
-    )
 
+    response = Response({"detail": message}, status=status)
+    return add_stacktrace_to_response(response, exception)

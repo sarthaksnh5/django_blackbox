@@ -3,7 +3,7 @@ Serializers for the read-only API.
 """
 from rest_framework import serializers
 
-from django_blackbox.models import Incident, RequestActivity
+from django_blackbox.models import Incident, RequestActivity, RequestDocument
 
 
 class IncidentSerializer(serializers.ModelSerializer):
@@ -28,7 +28,6 @@ class IncidentSerializer(serializers.ModelSerializer):
             "path",
             "query_string",
             "user_id",
-            "session_key",
             "ip_address",
             "user_agent",
             "headers",
@@ -47,6 +46,15 @@ class IncidentSerializer(serializers.ModelSerializer):
         # Note: stacktrace excluded by default for size, can be added if needed
 
 
+class RequestDocumentSerializer(serializers.ModelSerializer):
+    """Document metadata only; file contents are never served by the API."""
+
+    class Meta:
+        model = RequestDocument
+        fields = ["id", "direction", "field_name", "file_name", "content_type", "size", "sha256", "stored", "error"]
+        read_only_fields = fields
+
+
 class RequestActivitySerializer(serializers.ModelSerializer):
     """Serializer for RequestActivity model (read-only)."""
 
@@ -55,8 +63,8 @@ class RequestActivitySerializer(serializers.ModelSerializer):
         read_only=True,
         format="%Y-%m-%d %H:%M:%S %Z",
     )
-    user_username = serializers.CharField(source="user.username", read_only=True)
-    user_email = serializers.CharField(source="user.email", read_only=True)
+    user_display = serializers.SerializerMethodField()
+    documents = RequestDocumentSerializer(many=True, read_only=True)
     related_object_repr = serializers.SerializerMethodField()
 
     class Meta:
@@ -75,8 +83,7 @@ class RequestActivitySerializer(serializers.ModelSerializer):
             "request_id",
             "incident",
             "user",
-            "user_username",
-            "user_email",
+            "user_display",
             "is_authenticated",
             "ip_address",
             "user_agent",
@@ -94,8 +101,12 @@ class RequestActivitySerializer(serializers.ModelSerializer):
             "custom_action",
             "custom_payload",
             "extra",
+            "documents",
         ]
         read_only_fields = fields
+
+    def get_user_display(self, obj):
+        return str(obj.user) if obj.user_id else None
 
     def get_related_object_repr(self, obj):
         """Get string representation of related object."""

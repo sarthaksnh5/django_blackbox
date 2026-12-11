@@ -9,7 +9,19 @@ class DjangoBlackboxConfig(AppConfig):
     verbose_name = "Django Black Box"
 
     def ready(self):
-        """Register signal handlers when app is ready."""
-        # Import activity tracking to register signal handlers
-        from . import activity_tracking  # noqa: F401
+        from django.core.signals import setting_changed
+        from django.db.models.signals import post_delete
 
+        from django_blackbox import checks  # noqa: F401 - registers system checks
+        from django_blackbox.activity_tracking import connect_signals
+        from django_blackbox.conf import _on_setting_changed
+        from django_blackbox.documents import delete_stored_file
+        from django_blackbox.models import RequestDocument
+
+        connect_signals()
+        post_delete.connect(
+            delete_stored_file,
+            sender=RequestDocument,
+            dispatch_uid="django_blackbox_delete_stored_document",
+        )
+        setting_changed.connect(_on_setting_changed, dispatch_uid="django_blackbox_setting_changed")

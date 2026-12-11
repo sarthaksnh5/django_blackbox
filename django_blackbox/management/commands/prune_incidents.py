@@ -43,7 +43,7 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timezone.timedelta(days=older_than)
         
         # Count incidents to delete
-        queryset = Incident.objects.filter(occurred_at__lt=cutoff)
+        queryset = Incident.objects.using(get_conf().DATABASE_ALIAS).filter(occurred_at__lt=cutoff)
         count = queryset.count()
         
         if count == 0:
@@ -64,30 +64,16 @@ class Command(BaseCommand):
             )
             return
         
-        # Actually delete
+        # Count by status before deleting; the queryset is empty afterwards.
+        status_counts = list(
+            queryset.order_by().values("status").annotate(count=models.Count("id"))
+        )
         self.stdout.write(
             self.style.WARNING(f"Deleting {count} incidents older than {older_than} days...")
         )
-        
-        # Group by status for reporting
-        status_counts = queryset.values("status").annotate(
-            count=models.Count("id")
-        )
-        
-        # Delete
         deleted, _ = queryset.delete()
-        
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Successfully deleted {deleted} incidents."
-            )
-        )
-        
-        # Show breakdown by status
+        self.stdout.write(self.style.SUCCESS(f"Successfully deleted {deleted} objects."))
         if status_counts:
             self.stdout.write("\nBreakdown by status:")
             for item in status_counts:
-                self.stdout.write(
-                    f"  {item['status']}: {item['count']}"
-                )
-
+                self.stdout.write(f"  {item['status']}: {item['count']}")

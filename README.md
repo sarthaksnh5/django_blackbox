@@ -15,7 +15,9 @@ A reusable, production-ready Django app that **captures and tracks HTTP errors**
 - ✅ **Stack trace helpers** – Easy-to-use helpers for capturing full stack traces
 - ✅ **Django Admin integration** – View and manage incidents in Django admin
 - ✅ **Optional read-only API** – Programmatic access to incident data
-- ✅ **Database-agnostic** – Works with any Django-supported database
+- ✅ **PostgreSQL** – Needs PostgreSQL (incident tags use `ArrayField`)
+- ✅ **Redaction by default** – Passwords, tokens, OTPs, API keys, cookies and JWTs are masked in headers, query strings, bodies and model snapshots
+- ✅ **Document logging** – Records files uploaded in form requests and files returned as downloads, and can optionally store them
 - ✅ **DRF integration** – Seamless integration with Django REST Framework
 - ✅ **Fallback logging** – Writes to file if database save fails
 - ✅ **Retention management** – Command to prune old incidents
@@ -31,12 +33,6 @@ A reusable, production-ready Django app that **captures and tracks HTTP errors**
 pip install django-blackbox
 ```
 
-For ULID-based incident IDs (shorter, sortable):
-
-```bash
-pip install django-blackbox[ulid]
-```
-
 ### Development Installation
 
 If you're developing the library or want to use it from source:
@@ -48,8 +44,8 @@ cd path/to/django-blackbox
 # Install in editable mode
 pip install -e .
 
-# Or with optional dependencies
-pip install -e ".[ulid]"
+# Or with the development tools
+pip install -e ".[dev]"
 ```
 
 This installs the package in "editable" mode, so any changes you make to the code are immediately available without reinstalling.
@@ -92,14 +88,27 @@ REST_FRAMEWORK = {
 
 ### 4. Database Migrations
 
-Run migrations to create the Incident and RequestActivity models:
+django-blackbox ships **no migrations**. Your project owns them, so they live in
+your repository and survive reinstalls. Point Django at a package in your project:
+
+```python
+# settings.py
+MIGRATION_MODULES = {
+    "django_blackbox": "myproject.blackbox_migrations",
+}
+```
+
+Then create the empty package and generate the migrations:
 
 ```bash
+mkdir -p myproject/blackbox_migrations && touch myproject/blackbox_migrations/__init__.py
 python manage.py makemigrations django_blackbox
 python manage.py migrate
 ```
 
-> **Note:** Migration files are not pre-authored in the package. You generate them per your environment (e.g., Postgres, MySQL, SQLite).
+Commit `myproject/blackbox_migrations/`. After upgrading django-blackbox, run
+`makemigrations django_blackbox` again to pick up model changes.
+`manage.py check` warns (`django_blackbox.W001`) when `MIGRATION_MODULES` is not set.
 
 ### 5. Configure Settings (Optional)
 
@@ -170,7 +179,7 @@ If you configure `CUSTOM_ERROR_FORMAT`:
 
 ### HTML Response (browsers)
 
-For HTML requests, Django's default 500 template is shown (or a custom template via `OVERRIDE_500_TEMPLATE`).
+For HTML requests, Django's normal 500 handling applies (your `handler500` or `500.html` template).
 
 ## Configuration
 
@@ -288,11 +297,31 @@ DJANGO_BLACKBOX = {
 
 ```python
 DJANGO_BLACKBOX = {
+    # Database alias for all django-blackbox writes (use a separate alias so
+    # an aborted transaction in the request does not lose the log).
+    "DATABASE_ALIAS": "default",
+
+    # Number of reverse proxies in front of Django. None keeps the legacy
+    # behaviour (left-most X-Forwarded-For value), which clients can spoof.
+    "NUM_PROXIES": None,
+
+    # Accept a valid UUID in an incoming X-Request-ID header.
+    "TRUST_REQUEST_ID_HEADER": True,
+
+    # Replace the built-in redaction lists instead of extending them.
+    "REDACT_REPLACE_DEFAULTS": False,
+
+    # Activity retention for prune_activity (None = RETENTION_DAYS).
+    "ACTIVITY_RETENTION_DAYS": None,
+
+    # Model change tracking.
+    "ACTIVITY_TRACK_MODEL_CHANGES": True,
+    "TRACKED_MODELS": [],             # e.g. ["complaint.complaint"]; empty = all
+    "UNTRACKED_MODELS": [],           # e.g. ["sessions.session"]
+    "UNTRACKED_FIELDS": ["password"],
+
     # Custom user resolution function (dotted path)
     "USER_RESOLUTION_CALLABLE": "myapp.utils.get_user_id",
-    
-    # Custom 500 template (dotted path)
-    "OVERRIDE_500_TEMPLATE": "myapp/errors/500.html",
     
     # Return original 5xx status code (don't mask)
     "RETURN_ORIGINAL_500_STATUS": True,
@@ -547,7 +576,103 @@ from django_blackbox.api.permissions import DEFAULT_PERMISSION_CLASS
 # In your DRF settings or view
 ```
 
+## Document Logging
+
+Every request that uploads files (multipart form data) or returns a file
+(a response with `Content-Disposition: attachment`, or a non-text content type
+such as PDF, images or spreadsheets) is a **document request**.
+
+**Always on:** the activity row describes each file: field name, file name,
+content type and size. File bytes are never copied into `request_body` or
+`response_body`; you see a `__files__` or `__document__` placeholder instead.
+
+**Optional storage:** with `DOCUMENT_STORE = True`, each file is also saved to
+storage and gets a `RequestDocument` row linked to the activity.
+
+```python
+DJANGO_BLACKBOX = {
+    "DOCUMENT_STORE": True,
+
+    # Where files go. One of:
+    #   None                    -> STORAGES["default"] (your current storage, e.g. S3)
+    #   "blackbox"              -> an alias from settings.STORAGES
+    #   {"BACKEND": ..., "OPTIONS": {...}}  -> a storage built just for documents
+    "DOCUMENT_STORAGE": None,
+
+    # Key prefix (strftime). The key ends in a random UUID, never the client's file name.
+    "DOCUMENT_UPLOAD_TO": "blackbox/documents/%Y/%m/%d/",
+
+    # Larger files are recorded but not stored.
+    "DOCUMENT_MAX_BYTES": 25 * 1024 * 1024,
+
+    # Dotted path to callable(user) -> bool. Default: users holding
+    # django_blackbox.download_requestdocument (so superusers only, unless granted).
+    "DOCUMENT_ACCESS_CALLABLE": None,
+}
+```
+
+A separate storage, in the same shape as Django's `STORAGES`:
+
+```python
+STORAGES = {
+    "default": {...},
+    "staticfiles": {...},
+    "blackbox": {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {"bucket_name": "my-audit-bucket", "default_acl": "private"},
+    },
+}
+DJANGO_BLACKBOX = {"DOCUMENT_STORE": True, "DOCUMENT_STORAGE": "blackbox"}
+```
+
+Turn storage on or off for one view, whatever the global setting:
+
+```python
+class ReportExportView(APIView):
+    blackbox_store_documents = True
+```
+
+How it behaves:
+
+- **Failures never break the request.** If storage is down or the file is too big,
+  the `RequestDocument` row is still written with `stored=False` and an `error`.
+- **Streaming responses** (`FileResponse`, `StreamingHttpResponse`) are described,
+  not copied, so the download is never read twice.
+- **Deletion follows the activity log.** Deleting a `RequestActivity` deletes its
+  `RequestDocument` rows, and each stored file is removed from storage once the
+  deletion commits. `prune_activity` therefore prunes documents too.
+- **Access.** Files are downloaded only from the admin (Request activity page,
+  Documents field), as attachments with `X-Content-Type-Options: nosniff`.
+  The REST API returns document metadata only.
+
+## Security Notes
+
+- Redaction is on by default and covers headers, query strings, request and
+  response bodies, form fields and model snapshots. `REDACT_FIELDS` and
+  `REDACT_HEADERS` **add** to the built-in lists; set `REDACT_REPLACE_DEFAULTS: True`
+  to replace them instead.
+- Keys match by word: `refresh_token`, `refreshToken` and `X-Refresh-Token` are
+  masked, `pincode` and `footprint` are not.
+- Session keys are stored as SHA-256 hashes.
+- Incoming `X-Request-ID` values are accepted only when they are valid UUIDs
+  (`TRUST_REQUEST_ID_HEADER: False` ignores them entirely).
+- Behind a proxy, set `NUM_PROXIES` to the number of proxies you run so client IPs
+  come from the trusted end of `X-Forwarded-For`.
+- The admin escapes everything it shows. Activity rows are read-only and only
+  superusers can delete them.
+
 ## Management Commands
+
+### Prune Old Activity
+
+Delete request activity (and stored documents) older than `ACTIVITY_RETENTION_DAYS`
+(falls back to `RETENTION_DAYS`). Run it daily:
+
+```bash
+python manage.py prune_activity
+python manage.py prune_activity --older-than=30 --batch-size=5000
+python manage.py prune_activity --dry-run
+```
 
 ### Prune Old Incidents
 
@@ -757,14 +882,12 @@ A: Yes, set `RETURN_400_INSTEAD_OF_500: True` in your configuration.
 **Q: Will it change my 5xx status code to 200?**  
 A: No. The status code is preserved (or changed to 400 if configured).
 
-**Q: Can I use my own HTML template?**  
-A: Yes, set `OVERRIDE_500_TEMPLATE` to a dotted path.
-
 **Q: Does it work with multiple databases?**  
-A: Yes, Django's database routing is respected.
+A: Yes. Set `DATABASE_ALIAS` to write all django-blackbox rows to one alias.
+PostgreSQL is required.
 
 **Q: Can I use this with async Django?**  
-A: The middleware uses contextvars which work with async.
+A: The middleware is synchronous. Under ASGI, Django runs it in a thread, which works but adds a thread hop per request.
 
 **Q: How does sampling work?**  
 A: `SAMPLE_RATE: 0.5` means 50% of incidents are captured.
@@ -807,22 +930,18 @@ python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install in editable mode with all dependencies
-pip install -e ".[ulid,dev]"
+pip install -e ".[dev]"
 ```
 
 ### Running Tests
 
+Tests need PostgreSQL. Connection settings come from `BLACKBOX_TEST_DB_*`
+environment variables (see `tests/settings.py`).
+
 ```bash
-# Run all tests
-python manage.py test tests
-
-# Run specific test file
-python manage.py test tests.test_models
-
-# Run with coverage
-pip install coverage
-coverage run --source='django_blackbox' manage.py test tests
-coverage report
+docker run -d --name blackbox-test-pg -e POSTGRES_USER=bb -e POSTGRES_PASSWORD=bb -p 55432:5432 postgres:17-alpine
+export BLACKBOX_TEST_DB_USER=bb BLACKBOX_TEST_DB_PASSWORD=bb BLACKBOX_TEST_DB_NAME=bb BLACKBOX_TEST_DB_HOST=127.0.0.1 BLACKBOX_TEST_DB_PORT=55432
+DJANGO_SETTINGS_MODULE=tests.settings python -m django test tests
 ```
 
 ### Building the Package
@@ -843,9 +962,6 @@ python -m build
 # Install in editable mode (changes reflect immediately)
 pip install -e .
 
-# Install specific version
-pip install -e ".[ulid]"
-
 # Install for development with testing tools
 pip install -e ".[dev]"
 ```
@@ -857,7 +973,7 @@ pip install -e ".[dev]"
 django-admin startproject testproject
 cd testproject
 
-# Add server_incidents to INSTALLED_APPS and MIDDLEWARE in settings.py
+# Add django_blackbox to INSTALLED_APPS, MIDDLEWARE and MIGRATION_MODULES in settings.py
 # Run migrations
 python manage.py makemigrations django_blackbox
 python manage.py migrate
